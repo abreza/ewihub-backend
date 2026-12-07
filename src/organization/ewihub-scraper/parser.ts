@@ -83,6 +83,10 @@ export class EwihubScraperParser {
     return links;
   }
 
+  hasEmployeeDirectory(html: string): boolean {
+    return cheerio.load(html)('#tblReport').length > 0;
+  }
+
   parseEmployeeProfile(
     html: string,
     profileUrl: string,

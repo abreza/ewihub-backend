@@ -7,7 +7,9 @@ import {
   Body,
   Param,
   UseGuards,
+  Header,
   HttpCode,
+  HttpStatus,
   FileTypeValidator,
   MaxFileSizeValidator,
   ParseFilePipe,
@@ -22,11 +24,12 @@ import {
   ApiResponse,
   ApiBearerAuth,
   ApiParam,
+  ApiProperty,
   ApiBody,
   ApiConsumes,
 } from '@nestjs/swagger';
 import { OrganizationService } from './organization.service';
-import { EwihubScraperService } from './ewihub-scraper.service';
+import { EwihubSyncJobsService } from './ewihub-sync-jobs.service';
 import { CreateOrganizationDto } from './dto/create-organization.dto';
 import { UpdateOrganizationDto } from './dto/update-organization.dto';
 import { AddOrgUserDto, UpdateOrgUserDto } from './dto/org-user.dto';
@@ -35,18 +38,25 @@ import {
   OrganizationDetailRo,
   OrganizationListItemRo,
 } from './dto/organization.ro';
-import { SyncResultRo } from './dto/sync-result.ro';
+import { SyncJobRo } from './dto/sync-job.ro';
 import { UserRo } from '../user/dto/user.ro';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { AdminGuard } from '../auth/guards/admin.guard';
 import { OrgMemberGuard } from '../auth/guards/org-member.guard';
 import { SKIP_ADMIN_GUARD_KEY } from '../auth/guards/admin.guard';
 import { IdDto } from '../common/dto/id.dto';
+import { IsMongoId } from 'class-validator';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { SeedResultRo } from './dto/seed-result.ro';
 import { OrganizationSeedService } from './seed/organization-seed.service';
 import { CurrentUser, CurrentUserType } from '../auth/decorators/current-user.decorator';
 import { UserRole } from '../user/schemas/user.schema';
+
+class EwihubSyncJobParams extends IdDto {
+  @ApiProperty()
+  @IsMongoId()
+  jobId: string;
+}
 
 @ApiTags('Organizations')
 @ApiBearerAuth()
@@ -55,7 +65,7 @@ import { UserRole } from '../user/schemas/user.schema';
 export class OrganizationController {
   constructor(
     private readonly organizationService: OrganizationService,
-    private readonly ewihubScraperService: EwihubScraperService,
+    private readonly ewihubSyncJobsService: EwihubSyncJobsService,
     private readonly seedService: OrganizationSeedService,
   ) { }
 
@@ -163,46 +173,53 @@ export class OrganizationController {
   }
 
   @Post(':id/sync-ewihub-super-admin')
-  @HttpCode(200)
+  @HttpCode(HttpStatus.ACCEPTED)
   @ApiOperation({
-    summary: 'Sync employee data from ewihub.com (admin-based)',
+    summary: 'Queue an employee sync from ewihub.com using the configured admin account',
     description:
-      'Super-admin endpoint. Logs in to ewihub.com with admin credentials ' +
-      'creates a temporary org user, scrapes every employee ' +
-      'profile, upserts the data, and removes the temp user. ' +
-      'No org-user credentials required.',
+      'The background job uses a temporary organization user. Returns an existing job if a sync is already active.',
   })
-  @ApiResponse({ status: 200, type: SyncResultRo })
-  @ApiResponse({ status: 400, description: 'Admin credentials not configured or org not found' })
-  @ApiResponse({ status: 401, description: 'EWI Hub admin credentials invalid' })
+  @ApiResponse({ status: 202, type: SyncJobRo })
+  @ApiResponse({ status: 400, description: 'Admin credentials not configured' })
   @ApiResponse({ status: 404, description: 'Organization not found' })
   async syncFromEwihubSuperAdmin(
     @Param() { id }: IdDto,
-  ): Promise<SyncResultRo> {
-    return this.ewihubScraperService.scrapeAndSync(id);
+  ): Promise<SyncJobRo> {
+    return this.ewihubSyncJobsService.enqueue(id);
   }
 
   @Post(':id/sync-ewihub')
-  @HttpCode(200)
+  @HttpCode(HttpStatus.ACCEPTED)
   @ApiOperation({
-    summary: 'Sync employee data from ewihub.com',
+    summary: 'Queue an employee sync from ewihub.com',
     description:
-      'Logs in to ewihub.com with the supplied organization-user ' +
-      'credentials, scrapes every employee profile, and upserts the data. ' +
-      'Existing employees (matched by email) are updated; new ones are created.',
+      'The background job uses the supplied organization user credentials. Returns an existing job if a sync is already active.',
   })
-  @ApiResponse({ status: 200, type: SyncResultRo })
-  @ApiResponse({ status: 401, description: 'EWI Hub credentials invalid' })
+  @ApiResponse({ status: 202, type: SyncJobRo })
   @ApiResponse({ status: 404, description: 'Organization not found' })
   async syncFromEwihub(
     @Param() { id }: IdDto,
     @Body() dto: SyncEwihubDto,
-  ): Promise<SyncResultRo> {
-    return this.ewihubScraperService.scrapeAndSyncWithCredentials(
-      id,
-      dto.email,
-      dto.password,
-    );
+  ): Promise<SyncJobRo> {
+    return this.ewihubSyncJobsService.enqueue(id, dto);
+  }
+
+  @Get(':id/sync-ewihub/latest')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Get the active or most recent EWI Hub sync for an organization' })
+  @ApiResponse({ status: 200, type: SyncJobRo })
+  @ApiResponse({ status: 404, description: 'EWI Hub sync job not found' })
+  getLatestEwihubSync(@Param() { id }: IdDto): Promise<SyncJobRo> {
+    return this.ewihubSyncJobsService.getLatest(id);
+  }
+
+  @Get(':id/sync-ewihub/:jobId')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Get the progress and result of an EWI Hub sync job' })
+  @ApiResponse({ status: 200, type: SyncJobRo })
+  @ApiResponse({ status: 404, description: 'EWI Hub sync job not found' })
+  getEwihubSync(@Param() params: EwihubSyncJobParams): Promise<SyncJobRo> {
+    return this.ewihubSyncJobsService.getJob(params.id, params.jobId);
   }
 
   @Post('seed')

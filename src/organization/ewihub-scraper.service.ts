@@ -2,21 +2,22 @@ import {
   Injectable,
   Logger,
   BadRequestException,
+  BadGatewayException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import * as crypto from 'crypto';
-import { Employee, EmployeeDocument } from '../employee/schemas/employee.schema';
+import {
+  Employee,
+  EmployeeDocument,
+} from '../employee/schemas/employee.schema';
 import {
   Organization,
   OrganizationDocument,
 } from './schemas/organization.schema';
-import {
-  CONCURRENCY,
-  humanSleep,
-} from './ewihub-scraper/constants';
+import { CONCURRENCY, humanSleep } from './ewihub-scraper/constants';
 import { HttpSession } from './ewihub-scraper/http-session';
 import { EwihubScraperParser } from './ewihub-scraper/parser';
 import {
@@ -26,6 +27,15 @@ import {
 } from './ewihub-scraper/types';
 
 export type { SyncResult } from './ewihub-scraper/types';
+
+export interface ScrapeSyncOptions {
+  jobId?: string;
+  signal?: AbortSignal;
+  onProgress?: (progress: {
+    totalProfiles: number;
+    processedProfiles: number;
+  }) => Promise<void>;
+}
 
 @Injectable()
 export class EwihubScraperService {
@@ -38,11 +48,18 @@ export class EwihubScraperService {
     private readonly employeeModel: Model<EmployeeDocument>,
     @InjectModel(Organization.name)
     private readonly orgModel: Model<OrganizationDocument>,
-  ) { }
+  ) {}
 
-  async scrapeAndSync(orgId: string): Promise<SyncResult> {
+  async scrapeAndSync(
+    orgId: string,
+    options: ScrapeSyncOptions = {},
+  ): Promise<SyncResult> {
+    const { jobId, signal } = options;
+    signal?.throwIfAborted();
     const adminEmail = this.configService.get<string>('EWIHUB_ADMIN_EMAIL');
-    const adminPassword = this.configService.get<string>('EWIHUB_ADMIN_PASSWORD');
+    const adminPassword = this.configService.get<string>(
+      'EWIHUB_ADMIN_PASSWORD',
+    );
     if (!adminEmail || !adminPassword) {
       throw new BadRequestException(
         'EWIHUB_ADMIN_EMAIL and EWIHUB_ADMIN_PASSWORD must be set in environment',
@@ -58,106 +75,100 @@ export class EwihubScraperService {
     const adminSession = new HttpSession();
 
     this.logger.log('Warming up session (visiting homepage)...');
-    await adminSession.fetch('https://ewihub.com');
+    const homepage = await adminSession.fetch('https://ewihub.com', { signal });
+    await homepage.body?.cancel();
 
-    this.logger.log(`Logging in to ewihub.com as admin (${adminEmail})...`);
-    await this.login(adminSession, adminEmail, adminPassword);
+    this.logger.log('Logging in to ewihub.com as admin...');
+    await this.login(adminSession, adminEmail, adminPassword, signal);
     this.logger.log('Admin login successful');
 
-    const editUrl = `https://ewihub.com/organizations/${orgAbbreviation}/edit`;
-    this.logger.log(`Fetching org edit page: ${editUrl}`);
-    const editRes = await adminSession.fetch(editUrl);
-    const editHtml = await editRes.text();
-    const pageData = this.parser.parseOrgEditPage(editHtml);
-
-    const tempEmail = `_sync_${crypto.randomBytes(4).toString('hex')}@ewihub-temp.io`;
+    const jobKey = jobId
+      ? crypto.createHash('sha256').update(jobId).digest('hex').slice(0, 20)
+      : crypto.randomBytes(10).toString('hex');
+    const tempEmail = `_sync_${jobKey}@ewihub-temp.io`;
+    const tempNamePrefix = `_SyncBot_${jobKey}_`;
+    const tempName = tempNamePrefix + crypto.randomBytes(6).toString('hex');
     const tempPassword = crypto.randomBytes(16).toString('base64url');
-    const tempName = '_SyncBot';
 
-    this.logger.log(`Creating temp user: ${tempEmail}`);
-    await this.submitOrgForm(adminSession, orgAbbreviation, pageData, {
-      action: 'add',
-      name: tempName,
-      email: tempEmail,
-      password: tempPassword,
-    });
-
-    await humanSleep();
-
-    const editRes2 = await adminSession.fetch(editUrl);
-    const editHtml2 = await editRes2.text();
-    const pageData2 = this.parser.parseOrgEditPage(editHtml2);
-    const tempUserRow = pageData2.users.find((u) => u.email === tempEmail);
-
-    try {
-      const scraperSession = new HttpSession();
-
-      await scraperSession.fetch('https://ewihub.com');
-
-      this.logger.log(`Logging in as temp user: ${tempEmail}`);
-      await this.login(scraperSession, tempEmail, tempPassword);
-      this.logger.log('Temp user login successful');
-
-      this.logger.log('Fetching employee directory...');
-      const links = await this.fetchEmployeeLinks(scraperSession);
-      this.logger.log(`Found ${links.length} employee link(s)`);
-
-      if (links.length === 0) {
-        return {
-          success: true,
-          message: 'No employees found on ewihub.com for this account',
-          totalScraped: 0,
-          created: 0,
-          updated: 0,
-          errors: [],
-        };
+    let pageData = await this.fetchOrgEditPage(
+      adminSession,
+      orgAbbreviation,
+      signal,
+    );
+    const previousAttempt = pageData.users.find(
+      (user) => user.email === tempEmail,
+    );
+    if (previousAttempt) {
+      const ownerName = new RegExp(`^${tempNamePrefix}[0-9a-f]{12}$`);
+      if (!ownerName.test(previousAttempt.name)) {
+        throw new BadGatewayException(
+          'The temporary legacy EWI Hub account name is already in use',
+        );
       }
 
-      this.logger.log(
-        `Scraping ${links.length} profiles (concurrency=${CONCURRENCY})...`,
+      pageData = await this.deleteTempUser(
+        adminSession,
+        orgAbbreviation,
+        pageData,
+        previousAttempt,
+        signal,
       );
-      const scraped = await this.scrapeProfiles(scraperSession, links);
-      this.logger.log(`Scraped ${scraped.length} employee profiles`);
+    }
 
-      const result = await this.upsertEmployees(orgId, scraped);
-      this.logger.log(
-        `Sync complete: created=${result.created} updated=${result.updated} errors=${result.errors.length}`,
+    let syncSucceeded = false;
+    try {
+      this.logger.log('Creating temporary legacy EWI Hub account');
+      await this.submitOrgForm(
+        adminSession,
+        orgAbbreviation,
+        pageData,
+        {
+          action: 'add',
+          name: tempName,
+          email: tempEmail,
+          password: tempPassword,
+        },
+        signal,
       );
-
+      await humanSleep(signal);
+      const result = await this.scrapeAndSyncWithCredentials(
+        orgId,
+        tempEmail,
+        tempPassword,
+        options,
+      );
+      syncSucceeded = true;
       return result;
     } finally {
-      this.logger.log(`Cleaning up temp user: ${tempEmail}`);
       try {
-        const editRes3 = await adminSession.fetch(editUrl);
-        const editHtml3 = await editRes3.text();
-        const pageData3 = this.parser.parseOrgEditPage(editHtml3);
-        const userToDelete = pageData3.users.find(
-          (u) => u.email === tempEmail,
+        const cleanupSignal = AbortSignal.timeout(30_000);
+        const currentPage = await this.fetchOrgEditPage(
+          adminSession,
+          orgAbbreviation,
+          cleanupSignal,
         );
-
-        if (userToDelete) {
-          await this.submitOrgForm(
+        const currentAttempt = currentPage.users.find(
+          (user) => user.email === tempEmail && user.name === tempName,
+        );
+        if (currentAttempt) {
+          await this.deleteTempUser(
             adminSession,
             orgAbbreviation,
-            pageData3,
-            {
-              action: 'delete',
-              id: userToDelete.id,
-              name: userToDelete.name,
-              email: userToDelete.email,
-              password: '****',
-            },
+            currentPage,
+            currentAttempt,
+            cleanupSignal,
           );
-          this.logger.log('Temp user deleted');
-        } else {
-          this.logger.warn(
-            'Temp user not found in edit page — may have already been removed',
+          this.logger.log('Temporary legacy EWI Hub account removed');
+        }
+      } catch {
+        this.logger.error(
+          'Could not remove the temporary legacy EWI Hub account',
+        );
+        if (syncSucceeded) {
+          throw new BadGatewayException(
+            'Employee data was saved, but the temporary legacy EWI Hub account could not be removed',
           );
         }
-      } catch (cleanupErr) {
-        this.logger.error(
-          `Failed to delete temp user ${tempEmail}: ${(cleanupErr as Error).message}`,
-        );
       }
     }
   }
@@ -166,18 +177,21 @@ export class EwihubScraperService {
     orgId: string,
     email: string,
     password: string,
+    { onProgress, signal }: ScrapeSyncOptions = {},
   ): Promise<SyncResult> {
     const session = new HttpSession();
 
     this.logger.log('Warming up session...');
-    await session.fetch('https://ewihub.com');
+    const homepage = await session.fetch('https://ewihub.com', { signal });
+    await homepage.body?.cancel();
 
-    this.logger.log(`Logging in to ewihub.com as ${email}...`);
-    await this.login(session, email, password);
+    this.logger.log('Logging in to ewihub.com...');
+    await this.login(session, email, password, signal);
     this.logger.log('Login successful');
 
     this.logger.log('Fetching employee directory...');
-    const links = await this.fetchEmployeeLinks(session);
+    const links = await this.fetchEmployeeLinks(session, signal);
+    await onProgress?.({ totalProfiles: links.length, processedProfiles: 0 });
     this.logger.log(`Found ${links.length} employee link(s)`);
 
     if (links.length === 0) {
@@ -194,15 +208,83 @@ export class EwihubScraperService {
     this.logger.log(
       `Scraping ${links.length} profiles (concurrency=${CONCURRENCY})...`,
     );
-    const scraped = await this.scrapeProfiles(session, links);
+    const { scraped, errors } = await this.scrapeProfiles(session, links, {
+      onProgress,
+      signal,
+    });
     this.logger.log(`Scraped ${scraped.length} employee profiles`);
+    if (scraped.length === 0) {
+      throw new BadGatewayException(
+        'Could not read any employee profiles on legacy EWI Hub',
+      );
+    }
 
-    const result = await this.upsertEmployees(orgId, scraped);
+    const result = await this.upsertEmployees(orgId, scraped, signal);
+    result.errors = [...errors, ...result.errors];
+    if (result.created + result.updated === 0) {
+      throw new BadGatewayException(
+        'Legacy employee profiles were read but none could be saved',
+      );
+    }
     this.logger.log(
       `Sync complete: created=${result.created} updated=${result.updated} errors=${result.errors.length}`,
     );
 
     return result;
+  }
+
+  private async fetchOrgEditPage(
+    session: HttpSession,
+    orgAbbreviation: string,
+    signal?: AbortSignal,
+  ): Promise<OrgEditPageData> {
+    const res = await session.fetch(
+      `https://ewihub.com/organizations/${orgAbbreviation}/edit`,
+      { signal },
+    );
+    const html = await this.readAuthenticatedPage(
+      res,
+      'the organization settings',
+    );
+    const pageData = this.parser.parseOrgEditPage(html);
+    if (!pageData.csrfToken) {
+      throw new BadGatewayException(
+        'Could not read legacy EWI Hub organization settings',
+      );
+    }
+    return pageData;
+  }
+
+  private async deleteTempUser(
+    session: HttpSession,
+    orgAbbreviation: string,
+    pageData: OrgEditPageData,
+    user: OrgEditPageData['users'][number],
+    signal?: AbortSignal,
+  ): Promise<OrgEditPageData> {
+    if (!user.id) {
+      throw new BadGatewayException(
+        'Could not identify the temporary legacy EWI Hub account',
+      );
+    }
+    await this.submitOrgForm(
+      session,
+      orgAbbreviation,
+      pageData,
+      { ...user, action: 'delete' },
+      signal,
+    );
+    const updatedPage = await this.fetchOrgEditPage(
+      session,
+      orgAbbreviation,
+      signal,
+    );
+    if (updatedPage.users.some((candidate) => candidate.id === user.id)) {
+      throw new BadGatewayException(
+        'Could not remove the temporary legacy EWI Hub account',
+      );
+    }
+    return updatedPage;
   }
 
   private async submitOrgForm(
@@ -212,13 +294,15 @@ export class EwihubScraperService {
     userOp:
       | { action: 'add'; name: string; email: string; password: string }
       | {
-        action: 'delete';
-        id: string;
-        name: string;
-        email: string;
-        password: string;
-      },
+          action: 'delete';
+          id: string;
+          name: string;
+          email: string;
+          password: string;
+        },
+    signal?: AbortSignal,
   ): Promise<void> {
+    signal?.throwIfAborted();
     const boundary = `----WebKitFormBoundary${crypto.randomBytes(8).toString('hex')}`;
 
     const parts: string[] = [];
@@ -280,6 +364,7 @@ export class EwihubScraperService {
     const res = await session.fetch(
       `https://ewihub.com/organizations/${orgAbbreviation}`,
       {
+        signal,
         method: 'POST',
         headers: {
           'Content-Type': `multipart/form-data; boundary=${boundary}`,
@@ -288,34 +373,35 @@ export class EwihubScraperService {
       },
     );
 
-    const resText = await res.text();
-
-    if (
-      resText.includes('These credentials do not match') ||
-      res.status >= 400
-    ) {
-      throw new BadRequestException(
-        `Org form submission failed (status ${res.status})`,
-      );
-    }
+    await this.readAuthenticatedPage(res, 'the organization settings update');
   }
 
   private async login(
     session: HttpSession,
     email: string,
     password: string,
+    signal?: AbortSignal,
   ): Promise<void> {
-    const loginPageRes = await session.fetch('https://ewihub.com/login');
+    const loginPageRes = await session.fetch('https://ewihub.com/login', {
+      signal,
+    });
+    if (!loginPageRes.ok) {
+      await loginPageRes.body?.cancel();
+      throw new BadGatewayException(
+        `Legacy EWI Hub login page returned HTTP ${loginPageRes.status}`,
+      );
+    }
     const loginPageHtml = await loginPageRes.text();
     const token = this.parser.extractCsrfToken(loginPageHtml);
 
     if (!token) {
-      throw new BadRequestException(
+      throw new BadGatewayException(
         'Could not retrieve CSRF token from ewihub.com login page',
       );
     }
 
     const loginRes = await session.fetch('https://ewihub.com/login', {
+      signal,
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
@@ -327,22 +413,84 @@ export class EwihubScraperService {
     });
 
     const postLoginHtml = await loginRes.text();
-    if (postLoginHtml.includes('These credentials do not match')) {
+    if (
+      loginRes.status === 401 ||
+      postLoginHtml.includes('These credentials do not match')
+    ) {
       throw new UnauthorizedException(
-        'EWI Hub login failed — invalid credentials',
+        'Legacy EWI Hub rejected the login credentials',
+      );
+    }
+    if (!loginRes.ok) {
+      throw new BadGatewayException(
+        `Legacy EWI Hub login returned HTTP ${loginRes.status}`,
+      );
+    }
+    if (this.isLoginPage(loginRes)) {
+      throw new UnauthorizedException(
+        'Legacy EWI Hub did not accept the login',
       );
     }
   }
 
-  private async fetchEmployeeLinks(session: HttpSession): Promise<string[]> {
-    const res = await session.fetch('https://ewihub.com/employees?length=-1');
-    let html = await res.text();
-    let links = this.parser.parseEmployeeLinks(html);
+  private isLoginPage(res: Response): boolean {
+    return !!res.url && /^\/login\/?$/.test(new URL(res.url).pathname);
+  }
+
+  private async readAuthenticatedPage(
+    res: Response,
+    description: string,
+  ): Promise<string> {
+    if (res.status === 401 || this.isLoginPage(res)) {
+      await res.body?.cancel();
+      throw new UnauthorizedException(
+        'Legacy EWI Hub no longer accepts the current login',
+      );
+    }
+    if (!res.ok) {
+      await res.body?.cancel();
+      throw new BadGatewayException(
+        `Legacy EWI Hub returned HTTP ${res.status} for ${description}`,
+      );
+    }
+    return res.text();
+  }
+
+  private async fetchEmployeeLinks(
+    session: HttpSession,
+    signal?: AbortSignal,
+  ): Promise<string[]> {
+    const res = await session.fetch('https://ewihub.com/employees?length=-1', {
+      signal,
+    });
+    let links: string[] = [];
+    if (res.ok) {
+      const html = await this.readAuthenticatedPage(
+        res,
+        'the employee directory',
+      );
+      links = this.parser.parseEmployeeLinks(html);
+    } else {
+      await res.body?.cancel();
+    }
 
     if (links.length === 0) {
-      const res2 = await session.fetch('https://ewihub.com/employees');
-      html = await res2.text();
-      links = this.parser.parseEmployeeLinks(html);
+      const fallbackRes = await session.fetch('https://ewihub.com/employees', {
+        signal,
+      });
+      const fallbackHtml = await this.readAuthenticatedPage(
+        fallbackRes,
+        'the employee directory',
+      );
+      links = this.parser.parseEmployeeLinks(fallbackHtml);
+      if (
+        links.length === 0 &&
+        !this.parser.hasEmployeeDirectory(fallbackHtml)
+      ) {
+        throw new BadGatewayException(
+          'Could not read the legacy EWI Hub employee directory',
+        );
+      }
     }
 
     for (let i = links.length - 1; i > 0; i--) {
@@ -356,27 +504,45 @@ export class EwihubScraperService {
   private async scrapeProfiles(
     session: HttpSession,
     links: string[],
-  ): Promise<ScrapedEmployee[]> {
+    { onProgress, signal }: ScrapeSyncOptions,
+  ): Promise<{ scraped: ScrapedEmployee[]; errors: string[] }> {
     const results: ScrapedEmployee[] = [];
-    let idx = 0;
+    const errors: string[] = [];
+    let index = 0;
+    let processedProfiles = 0;
 
     const worker = async () => {
-      while (idx < links.length) {
-        const i = idx++;
+      while (index < links.length) {
+        signal?.throwIfAborted();
+        const i = index++;
         try {
-          const res = await session.fetch(links[i]);
-          const html = await res.text();
-          results[i] = this.parser.parseEmployeeProfile(html, links[i]);
-
-          await humanSleep();
-        } catch (err) {
-          this.logger.warn(
-            `Failed to scrape ${links[i]}: ${(err as Error).message}`,
+          const link = links[i];
+          if (new URL(link).origin !== 'https://ewihub.com') {
+            throw new BadGatewayException(
+              'Unexpected legacy EWI Hub profile address',
+            );
+          }
+          const res = await session.fetch(link, { signal });
+          const html = await this.readAuthenticatedPage(
+            res,
+            'an employee profile',
           );
-          results[i] = null as any;
-
-          await humanSleep();
+          const profile = this.parser.parseEmployeeProfile(html, link);
+          if (profile.email === 'Unknown') {
+            throw new BadGatewayException(
+              'Could not read the employee email address',
+            );
+          }
+          results[i] = profile;
+        } catch (err) {
+          signal?.throwIfAborted();
+          if (err instanceof UnauthorizedException) throw err;
+          this.logger.warn(`Could not read legacy EWI Hub profile ${i + 1}`);
+          errors.push(`Could not read legacy employee profile ${i + 1}`);
         }
+        processedProfiles++;
+        await onProgress?.({ totalProfiles: links.length, processedProfiles });
+        await humanSleep(signal);
       }
     };
 
@@ -386,35 +552,38 @@ export class EwihubScraperService {
       ),
     );
 
-    return results.filter(Boolean);
+    return { scraped: results.filter(Boolean), errors };
   }
 
   private async upsertEmployees(
     orgId: string,
     employees: ScrapedEmployee[],
+    signal?: AbortSignal,
   ): Promise<SyncResult> {
     let created = 0;
     let updated = 0;
     const errors: string[] = [];
 
-    for (const scraped of employees) {
+    const organization = new Types.ObjectId(orgId);
+    for (const [index, scraped] of employees.entries()) {
+      signal?.throwIfAborted();
       try {
         let employee = await this.employeeModel
           .findOne({
             email: scraped.email,
-            organization: new Types.ObjectId(orgId),
+            organization,
           })
           .exec();
 
-        if (!employee) {
+        const isNew = !employee;
+        if (isNew) {
           employee = new this.employeeModel({
             name: scraped.name,
             email: scraped.email,
             oldProfileUrl: scraped.profileUrl || null,
-            organization: new Types.ObjectId(orgId),
+            organization,
             trainings: [],
           });
-          created++;
         } else {
           if (scraped.name && scraped.name !== employee.name) {
             employee.name = scraped.name;
@@ -422,13 +591,16 @@ export class EwihubScraperService {
           if (scraped.profileUrl) {
             employee.oldProfileUrl = scraped.profileUrl;
           }
-          updated++;
         }
 
         this.mergeTrainings(employee, scraped);
+        signal?.throwIfAborted();
         await employee.save();
-      } catch (err) {
-        const msg = `Failed to upsert ${scraped.email}: ${(err as Error).message}`;
+        if (isNew) created++;
+        else updated++;
+      } catch {
+        signal?.throwIfAborted();
+        const msg = `Could not save legacy employee profile ${index + 1}`;
         this.logger.warn(msg);
         errors.push(msg);
       }
@@ -436,7 +608,7 @@ export class EwihubScraperService {
 
     return {
       success: true,
-      message: `Synced ${employees.length} employees from ewihub.com`,
+      message: `Synced ${created + updated} employees from ewihub.com`,
       totalScraped: employees.length,
       created,
       updated,
@@ -457,8 +629,7 @@ export class EwihubScraperService {
       if (existing) {
         existing.status = parsed.status;
         if (parsed.startedDate) existing.startedDate = parsed.startedDate;
-        if (parsed.completedDate)
-          existing.completedDate = parsed.completedDate;
+        if (parsed.completedDate) existing.completedDate = parsed.completedDate;
         if (parsed.courseData) existing.courseData = parsed.courseData;
       } else {
         employee.trainings.push(parsed as any);

@@ -1,4 +1,8 @@
-import { MAX_RETRIES, pickBrowserProfile, humanSleep, BrowserProfile } from './constants';
+import { setTimeout } from 'node:timers/promises';
+import { MAX_RETRIES, pickBrowserProfile, BrowserProfile } from './constants';
+
+const REQUEST_TIMEOUT_MS = 15_000;
+const MAX_REDIRECTS = 10;
 
 export class HttpSession {
   private cookies: Record<string, string> = {};
@@ -26,7 +30,6 @@ export class HttpSession {
       .map(([k, v]) => `${k}=${v}`)
       .join('; ');
   }
-
 
   private buildHeaders(
     url: string,
@@ -98,49 +101,52 @@ export class HttpSession {
     return headers;
   }
 
-
   async fetch(
     url: string,
     opts: RequestInit & { headers?: Record<string, string> } = {},
+    redirects = 0,
   ): Promise<Response> {
+    const signal = opts.signal;
+    signal?.throwIfAborted();
     const headers = this.buildHeaders(url, opts);
+    const maxAttempts = opts.method === 'POST' ? 1 : MAX_RETRIES;
 
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    let response: Response;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const requestTimeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
       try {
-        const res = await fetch(url, {
+        response = await fetch(url, {
           ...opts,
           headers,
           redirect: 'manual',
+          signal: signal
+            ? AbortSignal.any([signal, requestTimeout])
+            : requestTimeout,
         });
-
-        this.storeCookies(res);
-
-        if ([301, 302, 303, 307, 308].includes(res.status)) {
-          const location = res.headers.get('location');
-          if (location) {
-            this.lastUrl = url;
-            const next = new URL(location, url).href;
-            if (res.status === 303) {
-              return this.fetch(next);
-            }
-            return this.fetch(next, res.status === 307 || res.status === 308 ? opts : {});
-          }
-        }
-
-        this.lastUrl = url;
-
-        return res;
+        break;
       } catch (err) {
-        if (attempt < MAX_RETRIES) {
-          const base = attempt * 2000;
-          const jitter = Math.floor(Math.random() * 1000);
-          await new Promise((r) => setTimeout(r, base + jitter));
-        } else {
-          throw err;
-        }
+        signal?.throwIfAborted();
+        if (attempt === maxAttempts) throw err;
+        const delay = attempt * 2000 + Math.floor(Math.random() * 1000);
+        await setTimeout(delay, undefined, { signal: signal ?? undefined });
       }
     }
 
-    throw new Error(`Failed to fetch ${url} after ${MAX_RETRIES} retries`);
+    this.storeCookies(response);
+    this.lastUrl = url;
+    const location = response.headers.get('location');
+    if (location && [301, 302, 303, 307, 308].includes(response.status)) {
+      await response.body?.cancel();
+      const next = new URL(location, url);
+      if (redirects >= MAX_REDIRECTS || next.origin !== new URL(url).origin) {
+        throw new Error('Legacy EWI Hub returned an unexpected redirect');
+      }
+      const nextOptions = [307, 308].includes(response.status)
+        ? opts
+        : { signal };
+      return this.fetch(next.href, nextOptions, redirects + 1);
+    }
+
+    return response;
   }
 }

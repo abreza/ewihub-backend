@@ -7,6 +7,8 @@ import { OrganizationService } from './organization.service';
 import { OrganizationController } from './organization.controller';
 import { OrganizationSeedService } from './seed/organization-seed.service';
 import { EwihubScraperService } from './ewihub-scraper.service';
+import { EwihubSyncJobsService } from './ewihub-sync-jobs.service';
+import { EwihubSyncJob, EwihubSyncJobSchema } from './schemas/ewihub-sync-job.schema';
 import { UserModule } from '../user/user.module';
 
 @Module({
@@ -16,10 +18,11 @@ import { UserModule } from '../user/user.module';
     MongooseModule.forFeature([
       { name: Organization.name, schema: OrganizationSchema },
       { name: Employee.name, schema: EmployeeSchema },
+      { name: EwihubSyncJob.name, schema: EwihubSyncJobSchema },
     ]),
   ],
   controllers: [OrganizationController],
-  providers: [OrganizationService, OrganizationSeedService, EwihubScraperService],
+  providers: [OrganizationService, OrganizationSeedService, EwihubScraperService, EwihubSyncJobsService],
   exports: [OrganizationService],
 })
 export class OrganizationModule { }
