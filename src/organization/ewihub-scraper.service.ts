@@ -9,6 +9,7 @@ import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import * as crypto from 'crypto';
+import { Course, IN_PROGRESS_STATUSES } from '../employee/constants';
 import {
   Employee,
   EmployeeDocument,
@@ -20,10 +21,12 @@ import {
 import { CONCURRENCY, humanSleep } from './ewihub-scraper/constants';
 import { HttpSession } from './ewihub-scraper/http-session';
 import { EwihubScraperParser } from './ewihub-scraper/parser';
+import { trainingDate } from './ewihub-scraper/training-date';
 import {
   OrgEditPageData,
   ScrapedEmployee,
   SyncResult,
+  TransformedTraining,
 } from './ewihub-scraper/types';
 
 export type { SyncResult } from './ewihub-scraper/types';
@@ -620,20 +623,60 @@ export class EwihubScraperService {
     employee: EmployeeDocument,
     scraped: ScrapedEmployee,
   ): void {
+    const latest = new Map<string, TransformedTraining>();
     for (const st of scraped.trainings) {
       const parsed = this.parser.transformScrapedTraining(st);
-      const existing = employee.trainings.find(
-        (t) => t.course === parsed.course,
-      );
-
-      if (existing) {
-        existing.status = parsed.status;
-        if (parsed.startedDate) existing.startedDate = parsed.startedDate;
-        if (parsed.completedDate) existing.completedDate = parsed.completedDate;
-        if (parsed.courseData) existing.courseData = parsed.courseData;
-      } else {
-        employee.trainings.push(parsed as any);
+      const selected = latest.get(parsed.course);
+      if (!selected || this.isPreferredLegacyAttempt(parsed, selected)) {
+        latest.set(parsed.course, parsed);
       }
     }
+
+    for (const parsed of latest.values()) {
+      const stored = employee.trainings.filter(
+        (training) => training.course === parsed.course,
+      );
+      const existing = stored[stored.length - 1];
+      if (!existing) {
+        employee.trainings.push(parsed);
+        continue;
+      }
+
+      const incomingDate = trainingDate(parsed);
+      if (stored.some((training) => trainingDate(training) > incomingDate))
+        continue;
+      if (
+        parsed.course === Course.SelfAssessment &&
+        !parsed.courseData &&
+        !IN_PROGRESS_STATUSES.includes(existing.status)
+      )
+        continue;
+
+      existing.status = parsed.status;
+      if (
+        parsed.courseData &&
+        parsed.courseData.bodyPartsDiscomfort == null &&
+        trainingDate(existing) === incomingDate
+      ) {
+        parsed.courseData.bodyPartsDiscomfort =
+          existing.courseData?.bodyPartsDiscomfort;
+      }
+      existing.startedDate = parsed.startedDate;
+      existing.completedDate = parsed.completedDate;
+      if (parsed.courseData) existing.courseData = parsed.courseData;
+    }
+  }
+
+  private isPreferredLegacyAttempt(
+    candidate: TransformedTraining,
+    selected: TransformedTraining,
+  ): boolean {
+    if (
+      candidate.course === Course.SelfAssessment &&
+      !!candidate.courseData !== !!selected.courseData
+    ) {
+      return !!candidate.courseData;
+    }
+    return trainingDate(candidate) > trainingDate(selected);
   }
 }

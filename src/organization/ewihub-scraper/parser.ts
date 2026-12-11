@@ -1,4 +1,9 @@
 import * as cheerio from 'cheerio';
+import {
+  COMPLETED_STATUSES,
+  Course,
+  IN_PROGRESS_STATUSES,
+} from '../../employee/constants';
 import { ATTR_ALIASES, BODY_PART_ALIASES } from './constants';
 import {
   OrgEditPageData,
@@ -6,6 +11,25 @@ import {
   ScrapedTraining,
   TransformedTraining,
 } from './types';
+
+const DIAGRAM_PARTS = new Map(
+  Object.entries({
+    ...BODY_PART_ALIASES,
+    'left-eye': 'left-eye',
+    'right-eye': 'right-eye',
+  }),
+);
+
+const DISCOMFORT_AREA_PARTS = new Map([
+  ...Object.entries(BODY_PART_ALIASES),
+  ['eye', 'eyes'],
+  ['left-eye', 'eyes'],
+  ['right-eye', 'eyes'],
+  ['left-eyes', 'eyes'],
+  ['right-eyes', 'eyes'],
+  ['left-foot-ankle', 'leftFootOrAnkle'],
+  ['right-foot-ankle', 'rightFootOrAnkle'],
+]);
 
 export class EwihubScraperParser {
   extractCsrfToken(html: string): string | undefined {
@@ -87,49 +111,53 @@ export class EwihubScraperParser {
     return cheerio.load(html)('#tblReport').length > 0;
   }
 
-  parseEmployeeProfile(
-    html: string,
-    profileUrl: string,
-  ): ScrapedEmployee {
+  parseEmployeeProfile(html: string, profileUrl: string): ScrapedEmployee {
     const $ = cheerio.load(html);
 
     const name = $('.widget-user-username').text().trim() || 'Unknown';
     const email = $('.widget-user-desc').text().trim() || 'Unknown';
     const trainings: ScrapedTraining[] = [];
-    const bodyDiagram = this.parseBodyDiagram($);
+    const bodyDiagram = this.parseBodyDiagram($, $.root());
 
     $('.timeline-item').each((_, item) => {
-      const courseName = $(item).find('.timeline-header a').text().trim();
+      const card = $(item);
+      const courseName = card.find('.timeline-header a').text().trim();
       if (!courseName) return;
 
-      const status = $(item).find('.ribbon').text().trim() || 'Unknown';
+      const status = card.find('.ribbon').text().trim() || 'Unknown';
       const attributes: Record<string, string> = {};
 
-      $(item)
-        .find('.timeline-body table tr')
-        .each((__, row) => {
-          const rawKey = $(row).find('th').text().trim().replace(/:$/, '');
-          let val = $(row)
-            .find('td')
-            .html()
-            ?.replace(/<br\s*\/?>/gi, ', ')
-            .replace(/<\/?[^>]+(>|$)/g, '')
-            .replace(/\s\s+/g, ' ')
-            .trim();
-          if (val?.endsWith(',')) val = val.slice(0, -1);
+      card.find('.timeline-body table tr').each((__, row) => {
+        const rawKey = $(row).find('th').text().trim().replace(/:$/, '');
+        let val = $(row)
+          .find('td')
+          .html()
+          ?.replace(/<br\s*\/?>/gi, ', ')
+          .replace(/<\/?[^>]+(>|$)/g, '')
+          .replace(/\s\s+/g, ' ')
+          .trim();
+        if (val?.endsWith(',')) val = val.slice(0, -1);
 
-          if (rawKey && val) {
-            const key = this.normaliseAttrKey(rawKey);
-            attributes[key] = val;
-          }
-        });
+        if (rawKey && val) {
+          const key = this.normaliseAttrKey(rawKey);
+          attributes[key] = val;
+        }
+      });
 
       const entry: ScrapedTraining = { course: courseName, status, attributes };
-      if (/self.?assessment/i.test(courseName) && bodyDiagram) {
-        entry.bodyDiagram = bodyDiagram;
+      if (this.isAssessmentResult(entry)) {
+        entry.bodyDiagram = this.parseBodyDiagram($, card);
       }
       trainings.push(entry);
     });
+
+    // A page-level diagram cannot be attributed to a specific past attempt.
+    const assessments = trainings.filter((entry) =>
+      this.isAssessmentResult(entry),
+    );
+    if (assessments.length === 1 && !assessments[0].bodyDiagram) {
+      assessments[0].bodyDiagram = bodyDiagram;
+    }
 
     return { name, email, trainings, bodyDiagram, profileUrl };
   }
@@ -146,74 +174,69 @@ export class EwihubScraperParser {
       courseData: null,
     };
 
-    if (st.course === 'Self Assessment' && status !== 'pending') {
+    if (this.isAssessmentResult(st)) {
       result.courseData = this.buildSelfAssessmentData(a, st.bodyDiagram);
     }
 
     return result;
   }
 
+  private isAssessmentResult(training: ScrapedTraining): boolean {
+    const status = this.mapStatus(training.status);
+    return (
+      training.course === Course.SelfAssessment &&
+      (COMPLETED_STATUSES.includes(status) ||
+        (!IN_PROGRESS_STATUSES.includes(status) &&
+          Boolean(this.attr(training.attributes, 'result', 'discomfortAreas'))))
+    );
+  }
+
   private parseBodyDiagram(
     $: cheerio.CheerioAPI,
+    scope: ReturnType<cheerio.CheerioAPI>,
   ): Record<string, number> | null {
-    const diagram: Record<string, number> = {};
-    let found = false;
+    const paths = new Map<string, number>();
+    scope.find('path.body-part, path.eyes').each((_, el) => {
+      const classes = ($(el).attr('class') ?? '').split(/\s+/);
+      const side = classes.find(
+        (name) => name === 'left-eye' || name === 'right-eye',
+      );
+      const token = side ?? classes.find((name) => DIAGRAM_PARTS.has(name));
+      const severity = classes.find((name) => /^spectrum-\d+$/.test(name));
+      if (!token || !severity) return;
 
-    $('.body-part-text').each((_, el) => {
-      const classes = $(el).attr('class') || '';
-      const match = classes.match(/([\w-]+)-text\s+body-part-text/);
-      if (!match) return;
-
-      const rawPart = match[1];
-      const camel = BODY_PART_ALIASES[rawPart] || rawPart;
-      const severity = parseInt($(el).text().trim(), 10);
-
-      if (!isNaN(severity)) {
-        diagram[camel] = severity;
-        found = true;
-      }
+      const part = DIAGRAM_PARTS.get(token);
+      const score = Number(severity.slice('spectrum-'.length));
+      paths.set(part, Math.max(paths.get(part) ?? 0, score));
     });
 
-    if (!found) {
-      $('.body-part').each((_, el) => {
-        const tag = (
-          (el as any).tagName ||
-          (el as any).name ||
-          ''
-        ).toLowerCase();
-        if (tag !== 'path') return;
+    const labels = new Map<string, number>();
+    scope.find('.body-part-text').each((_, el) => {
+      const classes = ($(el).attr('class') ?? '').split(/\s+/);
+      const partClass = classes.find(
+        (name) =>
+          name.endsWith('-text') && DIAGRAM_PARTS.has(name.slice(0, -5)),
+      );
+      const text = $(el).text().trim();
+      if (!partClass || !/^\d+$/.test(text)) return;
 
-        const classes = $(el).attr('class') || '';
-        const match = classes.match(
-          /([\w-]+)\s+body-part\s+spectrum-(\d+)/,
-        );
-        if (!match) return;
+      const part = DIAGRAM_PARTS.get(partClass.slice(0, -5));
+      labels.set(part, Math.max(labels.get(part) ?? 0, Number(text)));
+    });
 
-        const rawPart = match[1];
-        if (rawPart === 'left-eye' || rawPart === 'right-eye') return;
-
-        const camel = BODY_PART_ALIASES[rawPart] || rawPart;
-        const severity = parseInt(match[2], 10);
-
-        if (!isNaN(severity)) {
-          diagram[camel] = severity;
-          found = true;
-        }
-      });
-
-      if (!diagram.eyes) {
-        $('path.eyes').each((_, el) => {
-          const classes = $(el).attr('class') || '';
-          const m = classes.match(/spectrum-(\d+)/);
-          if (m && !diagram.eyes) {
-            diagram.eyes = parseInt(m[1], 10);
-            found = true;
-          }
-        });
-      }
+    const parts = new Map([...paths, ...labels]);
+    const leftEye = parts.get('left-eye');
+    const rightEye = parts.get('right-eye');
+    if (leftEye !== undefined || rightEye !== undefined) {
+      parts.set(
+        'eyes',
+        labels.get('eyes') ?? Math.max(leftEye ?? 0, rightEye ?? 0),
+      );
+      parts.delete('left-eye');
+      parts.delete('right-eye');
     }
 
-    return found ? diagram : null;
+    return parts.size ? Object.fromEntries(parts) : null;
   }
 
   private buildSelfAssessmentData(
@@ -227,18 +250,31 @@ export class EwihubScraperParser {
     const issues = this.parseIssues(a);
     const result = this.attr(a, 'result') || null;
 
-    let bodyPartsDiscomfort: { bodyPart: string; severity: number }[] = [];
-    if (bodyDiagramRaw) {
-      bodyPartsDiscomfort = Object.entries(bodyDiagramRaw)
-        .filter(([, sev]) => sev > 0)
-        .map(([bodyPart, severity]) => ({ bodyPart, severity }));
+    const writtenRatings = new Map<string, number>();
+    for (const { area, severity } of discomforts) {
+      const key = area
+        .toLowerCase()
+        .normalize('NFKC')
+        .replace(/[\s/-]+/g, '-');
+      const part = DISCOMFORT_AREA_PARTS.get(key);
+      if (part && severity !== null) {
+        writtenRatings.set(
+          part,
+          Math.max(writtenRatings.get(part) ?? 0, severity),
+        );
+      }
     }
+    // The written ratings belong to this specific attempt and list its affected parts.
+    const ratings = writtenRatings.size
+      ? Array.from(writtenRatings)
+      : bodyDiagramRaw && Object.entries(bodyDiagramRaw);
+    const bodyPartsDiscomfort = ratings
+      ?.filter(([, severity]) => severity > 0)
+      .map(([bodyPart, severity]) => ({ bodyPart, severity }));
 
     return {
       demographic:
-        demographic && Object.keys(demographic).length > 0
-          ? demographic
-          : null,
+        demographic && Object.keys(demographic).length > 0 ? demographic : null,
       discomforts,
       actions,
       equipment,

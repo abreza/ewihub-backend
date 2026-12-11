@@ -35,7 +35,7 @@ import { EmployeeAttachmentService } from './employee-attachment.service';
 import { EmployeeNoteService } from './employee-note.service';
 import { CreateEmployeeDto } from './dto/create-employee.dto';
 import { UpdateEmployeeDto } from './dto/update-employee.dto';
-import { QueryEmployeesDto } from './dto/query-employees.dto';
+import { QueryCourseReportDto, QueryEmployeesDto } from './dto/query-employees.dto';
 import { AddTrainingDto } from './dto/add-training.dto';
 import { UpdateTrainingDto } from './dto/update-training.dto';
 import { UploadAttachmentDto } from './dto/upload-attachment.dto';
@@ -114,7 +114,7 @@ export class EmployeeController {
   async getCourseReport(
     @Req() req: Request,
     @Param('course') course: string,
-    @Query() query: QueryEmployeesDto,
+    @Query() query: QueryCourseReportDto,
   ): Promise<PaginatedRo<CourseReportRowRo>> {
     return this.reportingService.getCourseReport(
       course,

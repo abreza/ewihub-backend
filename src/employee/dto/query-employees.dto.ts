@@ -1,6 +1,13 @@
 import { IsOptional, IsString, IsInt, IsIn, Min, Max } from 'class-validator';
-import { ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiPropertyOptional, OmitType } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
+
+const EMPLOYEE_SORT_FIELDS = ['name', 'email', 'createdAt', 'updatedAt'] as const;
+const COURSE_REPORT_SORT_FIELDS = [
+  ...EMPLOYEE_SORT_FIELDS,
+  'startedDate',
+  'completedDate',
+] as const;
 
 export class QueryEmployeesDto {
   @ApiPropertyOptional({ description: 'Search by name or email' })
@@ -21,10 +28,10 @@ export class QueryEmployeesDto {
   @ApiPropertyOptional({
     description: 'Sort field',
     default: 'createdAt',
-    enum: ['name', 'email', 'createdAt', 'updatedAt'],
+    enum: EMPLOYEE_SORT_FIELDS,
   })
   @IsString()
-  @IsIn(['name', 'email', 'createdAt', 'updatedAt'])
+  @IsIn(EMPLOYEE_SORT_FIELDS)
   @IsOptional()
   sortBy?: string = 'createdAt';
 
@@ -57,4 +64,15 @@ export class QueryEmployeesDto {
   @Max(100)
   @IsOptional()
   limit?: number = 10;
+}
+
+export class QueryCourseReportDto extends OmitType(QueryEmployeesDto, ['sortBy']) {
+  @ApiPropertyOptional({
+    description: 'Sort field. Training date fields use the displayed attempt.',
+    default: 'createdAt',
+    enum: COURSE_REPORT_SORT_FIELDS,
+  })
+  @IsIn(COURSE_REPORT_SORT_FIELDS)
+  @IsOptional()
+  sortBy?: (typeof COURSE_REPORT_SORT_FIELDS)[number] = 'createdAt';
 }

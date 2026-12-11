@@ -1,15 +1,24 @@
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model, QueryFilter, Types } from 'mongoose';
+import { Model, PipelineStage, QueryFilter, Types } from 'mongoose';
 import { plainToInstance } from 'class-transformer';
 import { Employee, EmployeeDocument } from './schemas/employee.schema';
-import { QueryEmployeesDto } from './dto/query-employees.dto';
+import { QueryCourseReportDto } from './dto/query-employees.dto';
 import { PaginatedRo } from './dto/paginated.ro';
 import { CourseReportRowRo } from './dto/course-report-row.ro';
 import { ProgramStatsRo, CourseStatsRo } from './dto/program-stats.ro';
 import { DiscomfortSummaryRo } from './dto/discomfort-summary.ro';
 import { ChartAggregationRo } from './dto/chart-aggregation.ro';
 import { COMPLETED_STATUSES, IN_PROGRESS_STATUSES } from './constants';
+import { Training } from './schemas/training.schema';
+
+type CourseReportEmployee = Pick<
+  Employee,
+  'name' | 'email' | 'oldProfileUrl' | 'followUpStatus'
+> & {
+  _id: Types.ObjectId;
+  reportTraining?: Training & { _id: Types.ObjectId };
+};
 
 @Injectable()
 export class EmployeeReportingService {
@@ -109,7 +118,7 @@ export class EmployeeReportingService {
 
   async getCourseReport(
     course: string,
-    query: QueryEmployeesDto,
+    query: QueryCourseReportDto,
     orgFilter: string | null,
   ): Promise<PaginatedRo<CourseReportRowRo>> {
     const filter: QueryFilter<EmployeeDocument> = {
@@ -132,36 +141,66 @@ export class EmployeeReportingService {
     const limit = query.limit ?? 10;
     const skip = (page - 1) * limit;
 
+    const selectTraining: PipelineStage.Project = {
+      $project: {
+        name: 1,
+        email: 1,
+        oldProfileUrl: 1,
+        followUpStatus: 1,
+        reportTraining: {
+          $arrayElemAt: [
+            {
+              $filter: {
+                input: '$trainings',
+                as: 'training',
+                cond: { $eq: ['$$training.course', { $literal: course }] },
+              },
+            },
+            -1,
+          ],
+        },
+      },
+    };
+    const pagination: PipelineStage[] = [{ $skip: skip }, { $limit: limit }];
     const sortField = query.sortBy ?? 'createdAt';
     const sortDirection = query.sortOrder === 'asc' ? 1 : -1;
+    const order: PipelineStage[] =
+      sortField === 'startedDate' || sortField === 'completedDate'
+        ? [
+            selectTraining,
+            {
+              $set: {
+                sortDate: this.trainingDateExpression(`$reportTraining.${sortField}`),
+              },
+            },
+            { $set: { missingSortDate: { $eq: ['$sortDate', null] } } },
+            { $sort: { missingSortDate: 1, sortDate: sortDirection, _id: 1 } },
+            ...pagination,
+          ]
+        : [{ $sort: { [sortField]: sortDirection, _id: 1 } }, ...pagination, selectTraining];
 
     const [employees, total] = await Promise.all([
       this.employeeModel
-        .find(filter)
-        .sort({ [sortField]: sortDirection })
-        .skip(skip)
-        .limit(limit)
+        .aggregate<CourseReportEmployee>([{ $match: filter }, ...order])
         .exec(),
       this.employeeModel.countDocuments(filter).exec(),
     ]);
 
-    const data = employees.map((emp) => {
-      const obj = emp.toObject();
-      const training = [...obj.trainings].reverse().find((t) => t.course === course);
+    const data = employees.map(({ reportTraining: training, ...employee }) => {
       return plainToInstance(
         CourseReportRowRo,
         {
-          employeeId: obj._id.toString(),
-          name: obj.name,
-          email: obj.email,
-          oldProfileUrl: obj.oldProfileUrl,
+          employeeId: employee._id.toString(),
+          name: employee.name,
+          email: employee.email,
+          oldProfileUrl: employee.oldProfileUrl ?? null,
           course,
           status: training?.status ?? 'not_taken',
           startedDate: training?.startedDate ?? null,
           completedDate: training?.completedDate ?? null,
           result: training?.courseData?.result ?? null,
-          followUpStatus: obj.followUpStatus ?? null,
-          trainingId: (training as any)?._id?.toString() ?? null,
+          followUpStatus: employee.followUpStatus ?? null,
+          trainingId: training?._id?.toString() ?? null,
         },
         { excludeExtraneousValues: true },
       );
@@ -175,6 +214,35 @@ export class EmployeeReportingService {
       },
       { excludeExtraneousValues: true },
     ) as PaginatedRo<CourseReportRowRo>;
+  }
+
+  private trainingDateExpression(field: string) {
+    // Legacy exports use dates such as "2024 September 3". LMS and manual
+    // entries can use slash dates or ISO timestamps.
+    return {
+      $let: {
+        vars: {
+          date: {
+            $trim: {
+              input: { $convert: { input: field, to: 'string', onError: null, onNull: null } },
+            },
+          },
+        },
+        in: {
+          $ifNull: [
+            {
+              $dateFromString: {
+                dateString: '$$date',
+                format: '%Y %B %d',
+                onError: null,
+                onNull: null,
+              },
+            },
+            { $convert: { input: '$$date', to: 'date', onError: null, onNull: null } },
+          ],
+        },
+      },
+    };
   }
 
   async aggregateBodyPartData(
