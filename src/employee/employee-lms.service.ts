@@ -9,7 +9,13 @@ import { Model } from 'mongoose';
 import { Employee, EmployeeDocument } from './schemas/employee.schema';
 import { LmsPayloadDto } from './dto/lms-payload.dto';
 import { OrganizationService } from '../organization/organization.service';
-import { COMPLETED_STATUSES, IN_PROGRESS_STATUSES } from './constants';
+import { COMPLETED_STATUSES, IN_PROGRESS_STATUSES, OFFICE_TYPES, RISK_LEVELS } from './constants';
+
+function courseOption(value: unknown, options: readonly string[]): string | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toLowerCase();
+  return options.find((option) => option.toLowerCase() === normalized) ?? null;
+}
 
 const COURSE_SLUG_MAP: Record<string, string> = {
   'self-assessment': 'Self Assessment',
@@ -251,6 +257,8 @@ export class EmployeeLmsService {
     }
 
     return {
+      officeType: courseOption(raw.officeType ?? raw.Officetype ?? raw.OfficeType, OFFICE_TYPES),
+      riskLevel: courseOption(raw.riskLevel ?? raw.RiskLevel, RISK_LEVELS),
       demographic: Object.keys(demographic).length > 0 ? demographic : null,
       discomforts,
       actions,

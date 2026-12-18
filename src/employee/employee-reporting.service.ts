@@ -199,6 +199,8 @@ export class EmployeeReportingService {
           startedDate: training?.startedDate ?? null,
           completedDate: training?.completedDate ?? null,
           result: training?.courseData?.result ?? null,
+          officeType: training?.courseData?.officeType ?? null,
+          riskLevel: training?.courseData?.riskLevel ?? null,
           followUpStatus: employee.followUpStatus ?? null,
           trainingId: training?._id?.toString() ?? null,
         },

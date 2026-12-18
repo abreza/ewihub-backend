@@ -5,12 +5,14 @@ import {
   IsArray,
   IsOptional,
   IsEnum,
+  IsIn,
   ValidateNested,
   Min,
   Max,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { OFFICE_TYPES, RISK_LEVELS } from '../../constants';
 
 export class DemographicDto {
   @ApiPropertyOptional({ example: '25-34' })
@@ -162,6 +164,16 @@ export class BodyPartDiscomfortDto {
 }
 
 export class SelfAssessmentCourseDataDto {
+  @ApiPropertyOptional({ enum: OFFICE_TYPES })
+  @IsIn(OFFICE_TYPES)
+  @IsOptional()
+  officeType?: string | null;
+
+  @ApiPropertyOptional({ enum: RISK_LEVELS })
+  @IsIn(RISK_LEVELS)
+  @IsOptional()
+  riskLevel?: string | null;
+
   @ApiPropertyOptional({ type: DemographicDto })
   @ValidateNested()
   @Type(() => DemographicDto)

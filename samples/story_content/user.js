@@ -80,6 +80,8 @@ var apiURL = 'https://ewihub.posechecker.com/api/employees/lms/receive';
     'apiKey': apiKey,
 	'data': {
 		'completedOn': player.GetVar('SystemDate'),
+		'officeType': player.GetVar('Officetype'),
+		'riskLevel': player.GetVar('RiskLevel'),
 		'age': player.GetVar('Age'),
 		'height': player.GetVar('Height'),
 		'dominantHand': player.GetVar('DomHand'),

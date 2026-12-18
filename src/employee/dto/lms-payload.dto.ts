@@ -43,7 +43,7 @@ export class LmsPayloadDto {
   apiKey: string;
 
   @ApiPropertyOptional({
-    description: 'Course-specific data payload (null for started, object for finished)',
+    description: 'Course data (null for started). Self Assessment accepts officeType (Home or Company) and riskLevel (Low, Medium or High).',
     example: null,
   })
   @IsOptional()

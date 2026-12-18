@@ -3,6 +3,9 @@ export enum Course {
   SelfAssessment = 'Self Assessment',
 }
 
+export const OFFICE_TYPES = ['Home', 'Company'] as const;
+export const RISK_LEVELS = ['Low', 'Medium', 'High'] as const;
+
 export enum TrainingStatus {
   Pending = 'pending',
   Started = 'started',

@@ -1,7 +1,10 @@
 import { raw } from '@nestjs/mongoose';
+import { OFFICE_TYPES, RISK_LEVELS } from '../../constants';
 import { BodyPart } from '../../dto/course-data/self-assessment-course-data.dto';
 
 export const selfAssessmentRawSchema = {
+  officeType: { type: String, enum: OFFICE_TYPES },
+  riskLevel: { type: String, enum: RISK_LEVELS },
   demographic: raw({
     age: { type: String },
     heightRaw: { type: String },

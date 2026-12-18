@@ -1,4 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { OFFICE_TYPES, RISK_LEVELS } from '../../constants';
 import { Expose, Type } from 'class-transformer';
 import { BodyPart } from './self-assessment-course-data.dto';
 
@@ -94,6 +95,14 @@ export class BodyPartDiscomfortRo {
 
 
 export class SelfAssessmentCourseDataRo {
+  @Expose()
+  @ApiPropertyOptional({ enum: OFFICE_TYPES })
+  officeType: string | null;
+
+  @Expose()
+  @ApiPropertyOptional({ enum: RISK_LEVELS })
+  riskLevel: string | null;
+
   @Expose()
   @ApiPropertyOptional({ type: DemographicRo })
   @Type(() => DemographicRo)

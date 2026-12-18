@@ -1,7 +1,16 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { OFFICE_TYPES, RISK_LEVELS } from '../constants';
 import { Expose } from 'class-transformer';
 
 export class CourseReportRowRo {
+  @Expose()
+  @ApiPropertyOptional({ enum: OFFICE_TYPES })
+  officeType: string | null;
+
+  @Expose()
+  @ApiPropertyOptional({ enum: RISK_LEVELS })
+  riskLevel: string | null;
+
   @Expose()
   @ApiProperty({ description: 'Employee ID' })
   employeeId: string;
