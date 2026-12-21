@@ -1,6 +1,8 @@
 import { ApiExtraModels, ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Expose, Transform, Type } from 'class-transformer';
 import { Course } from '../constants';
+import { normalizeAssessmentLists } from '../assessment-lists';
+import { trainingStatus } from '../training-status';
 import { SelfAssessmentCourseDataRo } from './course-data/self-assessment-course-data.ro';
 import { OfficeErgonomicsCourseDataRo } from './course-data/office-ergonomics-course-data.ro';
 
@@ -22,6 +24,7 @@ export class TrainingRo {
 
   @Expose()
   @ApiProperty({ description: 'Training status' })
+  @Transform(({ obj }) => trainingStatus(obj), { toClassOnly: true })
   status: string;
 
   @Expose()
@@ -40,6 +43,10 @@ export class TrainingRo {
       { $ref: '#/components/schemas/OfficeErgonomicsCourseDataRo' },
     ],
   })
+  @Transform(({ value, obj }) =>
+    obj.course === Course.SelfAssessment ? normalizeAssessmentLists(value) : value,
+    { toClassOnly: true },
+  )
   @Type((obj) => {
     switch (obj?.object?.course) {
       case Course.SelfAssessment:

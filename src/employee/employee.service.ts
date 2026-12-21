@@ -17,6 +17,8 @@ import { EmployeeListItemRo } from './dto/employee-list-item.ro';
 import { EmployeeDetailRo } from './dto/employee-detail.ro';
 import { TrainingRo } from './dto/training.ro';
 import { PaginatedRo } from './dto/paginated.ro';
+import { Course } from './constants';
+import { assessmentStatusFilter, trainingStatus } from './training-status';
 
 @Injectable()
 export class EmployeeService {
@@ -61,7 +63,9 @@ export class EmployeeService {
     if (query.course) {
       filter['trainings.course'] = query.course;
     }
-    if (query.status) {
+    if (query.status && query.course === Course.SelfAssessment) {
+      filter.$expr = assessmentStatusFilter(query.status);
+    } else if (query.status) {
       filter['trainings.status'] = query.status;
     }
 
@@ -232,7 +236,7 @@ export class EmployeeService {
       const t = obj.trainings[i];
       if (!seen.has(t.course)) {
         seen.add(t.course);
-        trainingStatuses.push({ course: t.course, status: t.status });
+        trainingStatuses.push({ course: t.course, status: trainingStatus(t) });
       }
     }
 

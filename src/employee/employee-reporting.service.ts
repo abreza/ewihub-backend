@@ -9,8 +9,10 @@ import { CourseReportRowRo } from './dto/course-report-row.ro';
 import { ProgramStatsRo, CourseStatsRo } from './dto/program-stats.ro';
 import { DiscomfortSummaryRo } from './dto/discomfort-summary.ro';
 import { ChartAggregationRo } from './dto/chart-aggregation.ro';
-import { COMPLETED_STATUSES, IN_PROGRESS_STATUSES } from './constants';
+import { COMPLETED_STATUSES, Course, IN_PROGRESS_STATUSES } from './constants';
 import { Training } from './schemas/training.schema';
+import { assessmentResult, normalizeAssessmentLists } from './assessment-lists';
+import { assessmentStatusFilter, latestTraining, trainingStatus } from './training-status';
 
 type CourseReportEmployee = Pick<
   Employee,
@@ -71,12 +73,13 @@ export class EmployeeReportingService {
         }
 
         const stats = courseMap.get(t.course)!;
+        const status = trainingStatus(t);
         stats.enrolled++;
-        stats.breakdown[t.status] = (stats.breakdown[t.status] || 0) + 1;
+        stats.breakdown[status] = (stats.breakdown[status] || 0) + 1;
 
-        if (COMPLETED_STATUSES.includes(t.status)) {
+        if (COMPLETED_STATUSES.includes(status)) {
           stats.completed++;
-        } else if (IN_PROGRESS_STATUSES.includes(t.status)) {
+        } else if (IN_PROGRESS_STATUSES.includes(status)) {
           stats.inProgress++;
         }
       }
@@ -131,7 +134,9 @@ export class EmployeeReportingService {
       filter.$or = [{ name: regex }, { email: regex }];
     }
 
-    if (query.status) {
+    if (query.status && course === Course.SelfAssessment) {
+      filter.$expr = assessmentStatusFilter(query.status);
+    } else if (query.status) {
       filter['trainings'] = {
         $elemMatch: { course, status: query.status },
       };
@@ -147,18 +152,7 @@ export class EmployeeReportingService {
         email: 1,
         oldProfileUrl: 1,
         followUpStatus: 1,
-        reportTraining: {
-          $arrayElemAt: [
-            {
-              $filter: {
-                input: '$trainings',
-                as: 'training',
-                cond: { $eq: ['$$training.course', { $literal: course }] },
-              },
-            },
-            -1,
-          ],
-        },
+        reportTraining: latestTraining(course),
       },
     };
     const pagination: PipelineStage[] = [{ $skip: skip }, { $limit: limit }];
@@ -195,10 +189,12 @@ export class EmployeeReportingService {
           email: employee.email,
           oldProfileUrl: employee.oldProfileUrl ?? null,
           course,
-          status: training?.status ?? 'not_taken',
+          status: training ? trainingStatus(training) : 'not_taken',
           startedDate: training?.startedDate ?? null,
           completedDate: training?.completedDate ?? null,
-          result: training?.courseData?.result ?? null,
+          result: course === Course.SelfAssessment
+            ? assessmentResult(training?.courseData)
+            : training?.courseData?.result ?? null,
           officeType: training?.courseData?.officeType ?? null,
           riskLevel: training?.courseData?.riskLevel ?? null,
           followUpStatus: employee.followUpStatus ?? null,
@@ -332,14 +328,16 @@ export class EmployeeReportingService {
       const training = [...emp.trainings].reverse().find((t) => t.course === course);
       if (!training) continue;
 
-      const cd = training.courseData as Record<string, any> | null;
-
-      const resultLabel = this.mapStatusToResultLabel(training.status);
+      const status = trainingStatus(training);
+      const resultLabel = this.mapStatusToResultLabel(course, status);
       if (resultLabel) {
         resultCounts[resultLabel] = (resultCounts[resultLabel] || 0) + 1;
       }
 
-      if (!cd || IN_PROGRESS_STATUSES.includes(training.status)) continue;
+      if (!training.courseData || IN_PROGRESS_STATUSES.includes(status)) continue;
+      const cd = course === Course.SelfAssessment
+        ? normalizeAssessmentLists(training.courseData)
+        : training.courseData;
 
       const issueLabel = this.buildIssueLabel(cd);
       if (issueLabel) {
@@ -379,12 +377,13 @@ export class EmployeeReportingService {
     );
   }
 
-  private mapStatusToResultLabel(status: string): string | null {
+  private mapStatusToResultLabel(course: string, status: string): string | null {
     switch (status) {
       case 'pass':
+        return 'Pass';
       case 'completed':
       case 'finished':
-        return 'Pass';
+        return course === Course.SelfAssessment ? null : 'Pass';
       case 'action':
         return 'Action Needed';
       case 'assessment':

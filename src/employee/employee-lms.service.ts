@@ -8,7 +8,9 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { Employee, EmployeeDocument } from './schemas/employee.schema';
 import { LmsPayloadDto } from './dto/lms-payload.dto';
+import { normalizeAssessmentLists } from './assessment-lists';
 import { OrganizationService } from '../organization/organization.service';
+import { trainingStatus } from './training-status';
 import { COMPLETED_STATUSES, IN_PROGRESS_STATUSES, OFFICE_TYPES, RISK_LEVELS } from './constants';
 
 function courseOption(value: unknown, options: readonly string[]): string | null {
@@ -108,10 +110,14 @@ export class EmployeeLmsService {
       }
     }
 
-    const status = this.mapLmsStatus(payload.status);
     const courseData = payload.data
       ? this.transformCourseData(courseName, payload.data)
       : null;
+    const status = trainingStatus({
+      course: courseName,
+      status: this.mapLmsStatus(payload.status),
+      courseData,
+    });
 
     const now = new Date().toLocaleDateString('en-US');
 
@@ -256,7 +262,7 @@ export class EmployeeLmsService {
       issues.suggestions = this.parseStringList(raw.adjustmentResult);
     }
 
-    return {
+    return normalizeAssessmentLists({
       officeType: courseOption(raw.officeType ?? raw.Officetype ?? raw.OfficeType, OFFICE_TYPES),
       riskLevel: courseOption(raw.riskLevel ?? raw.RiskLevel, RISK_LEVELS),
       demographic: Object.keys(demographic).length > 0 ? demographic : null,
@@ -266,7 +272,7 @@ export class EmployeeLmsService {
       issues,
       result: raw.TMISresult || raw.result || null,
       bodyPartsDiscomfort,
-    };
+    });
   }
 
   private transformOfficeErgonomics(raw: Record<string, any>): Record<string, any> {
