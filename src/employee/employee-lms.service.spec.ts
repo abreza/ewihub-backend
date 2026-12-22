@@ -151,6 +151,7 @@ describe('LMS self assessment', () => {
   it.each([
     [{ Officetype: 'Home', RiskLevel: 'High' }, 'Home', 'High'],
     [{ officeType: 'Company', riskLevel: 'Medium' }, 'Company', 'Medium'],
+    [{ officetype: 'Home', risklevel: 'High' }, 'Home', 'High'],
     [{ OfficeType: ' home ', riskLevel: 'low' }, 'Home', 'Low'],
   ] as const)(
     'retains office and risk in employee and report responses for %j',

@@ -12,9 +12,12 @@ function courseOption(
 export function normalizeAssessmentOptions(raw: Record<string, unknown>) {
   return {
     officeType: courseOption(
-      raw.officeType ?? raw.Officetype ?? raw.OfficeType,
+      raw.officeType ?? raw.Officetype ?? raw.OfficeType ?? raw.officetype,
       OFFICE_TYPES,
     ),
-    riskLevel: courseOption(raw.riskLevel ?? raw.RiskLevel, RISK_LEVELS),
+    riskLevel: courseOption(
+      raw.riskLevel ?? raw.RiskLevel ?? raw.risklevel,
+      RISK_LEVELS,
+    ),
   };
 }
