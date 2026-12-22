@@ -21,7 +21,10 @@ import {
 import { CONCURRENCY, humanSleep } from './ewihub-scraper/constants';
 import { HttpSession } from './ewihub-scraper/http-session';
 import { EwihubScraperParser } from './ewihub-scraper/parser';
-import { trainingDate } from './ewihub-scraper/training-date';
+import {
+  parseTrainingDate,
+  trainingDate,
+} from './ewihub-scraper/training-date';
 import {
   OrgEditPageData,
   ScrapedEmployee,
@@ -653,13 +656,21 @@ export class EwihubScraperService {
         continue;
 
       existing.status = parsed.status;
-      if (
-        parsed.courseData &&
-        parsed.courseData.bodyPartsDiscomfort == null &&
-        trainingDate(existing) === incomingDate
-      ) {
-        parsed.courseData.bodyPartsDiscomfort =
-          existing.courseData?.bodyPartsDiscomfort;
+      if (parsed.courseData && trainingDate(existing) === incomingDate) {
+        const previous = existing.courseData;
+        parsed.courseData.bodyPartsDiscomfort ??= previous?.bodyPartsDiscomfort;
+        // Legacy profiles may omit the start, but conflicting starts identify separate attempts.
+        const previousStart = parseTrainingDate(existing.startedDate);
+        const incomingStart = parseTrainingDate(parsed.startedDate);
+        if (
+          Number.isFinite(incomingDate) &&
+          (previousStart === null ||
+            incomingStart === null ||
+            previousStart === incomingStart)
+        ) {
+          parsed.courseData.officeType ??= previous?.officeType ?? null;
+          parsed.courseData.riskLevel ??= previous?.riskLevel ?? null;
+        }
       }
       existing.startedDate = parsed.startedDate;
       existing.completedDate = parsed.completedDate;

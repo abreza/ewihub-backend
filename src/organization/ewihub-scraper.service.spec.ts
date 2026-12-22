@@ -18,6 +18,7 @@ function assessment(
   date: string,
   ratings = '',
   chart = '',
+  extraRows = '',
 ): string {
   const dateLabel = status === 'Pending' ? 'Started' : 'Completed';
   return `<article class="timeline-item">
@@ -26,6 +27,7 @@ function assessment(
     <div class="timeline-body"><table>
       <tr><th>${dateLabel}</th><td>${date}</td></tr>
       <tr><th>Discomforts</th><td>${ratings}</td></tr>
+      ${extraRows}
     </table>${chart}</div>
   </article>`;
 }
@@ -94,6 +96,72 @@ describe('legacy assessment imports', () => {
 
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  const reportDate = '2026 December 22';
+
+  it.each([
+    ['Office Type', 'Risk Level'],
+    ['Officetype', 'RiskLevel'],
+  ])('imports %s and %s alongside the assessment result', (office, risk) => {
+    const result = 'Assessment/Coaching Recommended';
+    const rows = `<tr><th>Result</th><td>${result}</td></tr>
+      <tr><th>${office}:</th><td> home </td></tr>
+      <tr><th>${risk}:</th><td>HIGH</td></tr>`;
+    const card = assessment('Assessment', reportDate, '', '', rows);
+    const parsed = parser.parseEmployeeProfile(profile(card), profileUrl);
+    const attempt = parser.transformScrapedTraining(parsed.trainings[0]);
+    expect(attempt.courseData).toMatchObject({
+      result,
+      officeType: 'Home',
+      riskLevel: 'High',
+    });
+  });
+
+  it.each([
+    ['12/22/2026', reportDate, 'company', '%RiskLevel%', 'Company', 'High'],
+    ['12/22/2026', reportDate, '', 'low', 'Home', 'Low'],
+    ['12/22/2026', '2026 December 23', '-', 'Unknown', null, null],
+    [null, '', '', '', null, null],
+  ])(
+    'only fills missing options on a known reimport (%s to %s, office %s, risk %s)',
+    async (completedDate, incoming, office, risk, officeType, riskLevel) => {
+      const employee = employeeWith([
+        {
+          _id: 'existing-assessment',
+          course: Course.SelfAssessment,
+          status: 'assessment',
+          startedDate: null,
+          completedDate,
+          courseData: { officeType: 'Home', riskLevel: 'High' },
+        },
+      ]);
+      const rows = `<tr><th>Office Type</th><td>${office}</td></tr>
+        <tr><th>Risk Level</th><td>${risk}</td></tr>`;
+      const card = assessment('Assessment', incoming, 'Eyes: 7', '', rows);
+      const [attempt] = await importProfile(profile(card), employee);
+      expect(attempt.courseData).toMatchObject({ officeType, riskLevel });
+    },
+  );
+
+  it('does not carry office or risk across different starts on the same completion day', async () => {
+    const employee = employeeWith([
+      {
+        _id: 'earlier-attempt',
+        course: Course.SelfAssessment,
+        status: 'assessment',
+        startedDate: '12/21/2026',
+        completedDate: '12/22/2026',
+        courseData: { officeType: 'Home', riskLevel: 'High' },
+      },
+    ]);
+    const rows = `<tr><th>Started</th><td>${reportDate}</td></tr>`;
+    const card = assessment('Assessment', reportDate, '', '', rows);
+    const [attempt] = await importProfile(profile(card), employee);
+    expect(attempt.courseData).toMatchObject({
+      officeType: null,
+      riskLevel: null,
+    });
   });
 
   it('uses each attempt’s written ratings and ignores an unrelated page-level chart', () => {

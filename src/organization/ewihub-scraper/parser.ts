@@ -1,4 +1,5 @@
 import * as cheerio from 'cheerio';
+import { normalizeAssessmentOptions } from '../../employee/assessment-options';
 import {
   COMPLETED_STATUSES,
   Course,
@@ -273,6 +274,7 @@ export class EwihubScraperParser {
       .map(([bodyPart, severity]) => ({ bodyPart, severity }));
 
     return {
+      ...normalizeAssessmentOptions(a),
       demographic:
         demographic && Object.keys(demographic).length > 0 ? demographic : null,
       discomforts,
